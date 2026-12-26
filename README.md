@@ -1,5 +1,9 @@
 # Grandma QA (`grandma-qa`)
 
+[![Smoke Tests](https://github.com/solomonzhao2-cyber/grandma-qa/actions/workflows/ci.yml/badge.svg)](https://github.com/solomonzhao2-cyber/grandma-qa/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](scripts/inspect_package.py)
+
 English | [简体中文](README.zh-CN.md)
 
 **A read-only pre-release QA gate & AI Agent Skill that tests your built delivery packages from a completely non-technical user's ("Grandma's") perspective before you ship them.**
@@ -77,11 +81,11 @@ flowchart LR
 
 - **Claude Code**:
   ```bash
-  git clone https://github.com/<your-user>/grandma-qa.git ~/.claude/skills/grandma-qa
+  git clone https://github.com/solomonzhao2-cyber/grandma-qa.git ~/.claude/skills/grandma-qa
   ```
 - **Antigravity**:
   ```bash
-  git clone https://github.com/<your-user>/grandma-qa.git ~/.gemini/config/skills/grandma-qa
+  git clone https://github.com/solomonzhao2-cyber/grandma-qa.git ~/.gemini/config/skills/grandma-qa
   ```
 - **Cursor / Codex / Other Agents**: Point your agent instructions to `SKILL.md` and optionally export `GRANDMA_QA_HOME=/path/to/grandma-qa`.
 

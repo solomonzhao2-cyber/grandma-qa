@@ -1,5 +1,9 @@
 # 老奶奶验收包 (`grandma-qa`)
 
+[![Smoke Tests](https://github.com/solomonzhao2-cyber/grandma-qa/actions/workflows/ci.yml/badge.svg)](https://github.com/solomonzhao2-cyber/grandma-qa/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](scripts/inspect_package.py)
+
 [English](README.md) | 简体中文
 
 **发包前最后一道只读出厂盲测门禁 & AI Agent Skill**：站在完全不懂电脑的“老奶奶”视角，把你打好的桌面软件、内网 Web 应用或安装器成品过一遍，揪出跨平台翻车点、路径/编码雷区、隐私泄露与一切多余操作步骤，输出《老奶奶验收报告》与《老奶奶减法清单》。
@@ -63,11 +67,11 @@ python3 scripts/inspect_package.py demo_broken_win_app.zip
 
 - **Claude Code**：
   ```bash
-  git clone https://github.com/<your-user>/grandma-qa.git ~/.claude/skills/grandma-qa
+  git clone https://github.com/solomonzhao2-cyber/grandma-qa.git ~/.claude/skills/grandma-qa
   ```
 - **Antigravity**：
   ```bash
-  git clone https://github.com/<your-user>/grandma-qa.git ~/.gemini/config/skills/grandma-qa
+  git clone https://github.com/solomonzhao2-cyber/grandma-qa.git ~/.gemini/config/skills/grandma-qa
   ```
 - **Cursor / Codex / 其他 Agent**：引导读取本仓库的 `SKILL.md`，可选设置 `GRANDMA_QA_HOME=/path/to/grandma-qa`。
 
