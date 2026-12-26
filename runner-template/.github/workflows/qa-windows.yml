@@ -1,0 +1,625 @@
+name: Grandma QA Windows Cleanroom
+run-name: "grandma-qa-win-${{ inputs.run_uuid }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        required: true
+        type: string
+      asset_name:
+        required: true
+        type: string
+      orig_name:
+        required: false
+        type: string
+        default: ""
+      run_uuid:
+        required: true
+        type: string
+      package_kind:
+        required: true
+        type: string
+        default: "zip"
+      entry:
+        required: false
+        type: string
+        default: ""
+      silent_args:
+        required: false
+        type: string
+        default: ""
+
+jobs:
+  # Job 1: Holds contents: write ONLY to download draft asset and immediately delete draft release
+  stage-input:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Download draft asset and immediately delete draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          ASSET_NAME: ${{ inputs.asset_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/qa_in"
+          trap 'gh release delete "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --yes >/dev/null 2>&1 || true' EXIT
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$ASSET_NAME" --dir "$RUNNER_TEMP/qa_in"
+          test -f "$RUNNER_TEMP/qa_in/$ASSET_NAME"
+
+      - name: Hand off payload to zero-permission Windows job
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-in-${{ inputs.run_uuid }}
+          path: ${{ runner.temp }}/qa_in/${{ inputs.asset_name }}
+          retention-days: 1
+
+  # Job 2: Runs package with permissions: {} (TRUE zero repo token even in Runner.Worker memory)
+  windows-qa:
+    needs: stage-input
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - name: Fetch staged payload
+        uses: actions/download-artifact@v4
+        with:
+          name: qa-in-${{ inputs.run_uuid }}
+          path: ${{ runner.temp }}/qa_in
+
+      - name: Run package in isolated Windows VM harness
+        shell: pwsh
+        env:
+          ASSET_NAME: ${{ inputs.asset_name }}
+          ORIG_NAME: ${{ inputs.orig_name }}
+          PACKAGE_KIND: ${{ inputs.package_kind }}
+          REQ_ENTRY: ${{ inputs.entry }}
+          SILENT_ARGS: ${{ inputs.silent_args }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          $inFile = Join-Path (Join-Path $env:RUNNER_TEMP "qa_in") $env:ASSET_NAME
+          $outDir = Join-Path $env:RUNNER_TEMP "qa_out"
+          $dest = Join-Path $env:USERPROFILE "Desktop\Grandma 测试 Test"
+          New-Item -ItemType Directory -Force -Path $dest, $outDir | Out-Null
+
+          function Write-Report($obj) {
+            $json = $obj | ConvertTo-Json -Depth 6
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            [System.IO.File]::WriteAllText((Join-Path $outDir "windows_report.json"), $json, $utf8NoBom)
+          }
+
+          # Edge screenshot: NO stdout/stderr redirection (avoids 4KB pipe deadlock), isolated profile, 20s hard kill
+          function Invoke-EdgeScreenshot($url, $shotPath) {
+            $edgeCandidates = @(
+              "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+              "C:\Program Files\Microsoft\Edge\Application\msedge.exe"
+            )
+            $edge = $edgeCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $edge) { return "EDGE_NOT_FOUND" }
+            $prof = Join-Path $env:RUNNER_TEMP ("edge-profile-" + [guid]::NewGuid().ToString("N").Substring(0,8))
+            New-Item -ItemType Directory -Force -Path $prof | Out-Null
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $edge
+            $psi.Arguments = "--headless=new --disable-gpu --no-sandbox --user-data-dir=`"$prof`" --no-first-run --run-all-compositor-stages-before-draw --window-size=1440,900 --timeout=15000 --screenshot=`"$shotPath`" `"$url`""
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $false
+            $psi.RedirectStandardError = $false
+            $p = [System.Diagnostics.Process]::Start($psi)
+            if (-not $p.WaitForExit(20000)) {
+              try { & taskkill /F /T /PID $p.Id 2>$null | Out-Null } catch {}
+              return "SCREENSHOT_TIMEOUT_20S"
+            }
+            if (Test-Path -LiteralPath $shotPath) { return "OK" }
+            return "NO_FILE_EXIT_$($p.ExitCode)"
+          }
+
+          # .NET BaseStream.CopyToAsync log capture + try/catch on Process.Start (catches arch mismatch / corrupt PE)
+          function Start-QAChild($filePath, $arguments, $workDir, $stdoutPath, $stderrPath) {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $filePath
+            $psi.Arguments = $arguments
+            $psi.WorkingDirectory = $workDir
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardInput = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+
+            $psi.Environment["PATH"] = "C:\Windows\System32;C:\Windows;C:\Windows\System32\Wbem;C:\Windows\System32\WindowsPowerShell\v1.0"
+            foreach ($k in @("PYTHONHOME","PYTHONPATH","VIRTUAL_ENV","CONDA_PREFIX","NODE_PATH","GH_TOKEN","GITHUB_TOKEN")) {
+              $psi.Environment.Remove($k) | Out-Null
+            }
+
+            $proc = New-Object System.Diagnostics.Process
+            $proc.StartInfo = $psi
+            try {
+              [void]$proc.Start()
+            } catch {
+              $errMsg = $_.Exception.Message
+              try { $proc.Dispose() } catch {}
+              return [pscustomobject]@{
+                Proc = $null
+                StartError = $errMsg
+                OutFs = $null
+                ErrFs = $null
+                OutTask = $null
+                ErrTask = $null
+              }
+            }
+
+            # Close stdin to supply EOF so `pause` never hangs
+            try { $proc.StandardInput.Close() } catch {}
+
+            $outFs = [System.IO.File]::Create($stdoutPath)
+            $errFs = [System.IO.File]::Create($stderrPath)
+            $outTask = $proc.StandardOutput.BaseStream.CopyToAsync($outFs)
+            $errTask = $proc.StandardError.BaseStream.CopyToAsync($errFs)
+
+            return [pscustomobject]@{
+              Proc = $proc
+              StartError = ""
+              OutFs = $outFs
+              ErrFs = $errFs
+              OutTask = $outTask
+              ErrTask = $errTask
+            }
+          }
+
+          function Close-QAHandle($h) {
+            if ($null -eq $h -or $null -eq $h.Proc) { return }
+            try { [void]$h.OutTask.Wait(3000) } catch {}
+            try { [void]$h.ErrTask.Wait(3000) } catch {}
+            try { $h.OutFs.Flush(); $h.OutFs.Dispose() } catch {}
+            try { $h.ErrFs.Flush(); $h.ErrFs.Dispose() } catch {}
+            try { $h.Proc.Dispose() } catch {}
+          }
+
+          function Get-TrackedPids($rootPid, $destRoot, $prePids) {
+            $all = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue
+            $set = [System.Collections.Generic.HashSet[int]]::new()
+            [void]$set.Add([int]$rootPid)
+            foreach ($pr in $all) {
+              if ($prePids -contains [int]$pr.ProcessId) { continue }
+              if ($pr.ExecutablePath -and $pr.ExecutablePath.StartsWith($destRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+                [void]$set.Add([int]$pr.ProcessId)
+              } elseif ($pr.CommandLine -and $pr.CommandLine.IndexOf($destRoot, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                [void]$set.Add([int]$pr.ProcessId)
+              }
+            }
+            # Expand ALL descendants after adding path-matched orphans (covers `start "" onefile.exe` -> %TEMP%\_MEIxxxx child)
+            $changed = $true
+            while ($changed) {
+              $changed = $false
+              foreach ($pr in $all) {
+                if ($set.Contains([int]$pr.ParentProcessId) -and -not $set.Contains([int]$pr.ProcessId)) {
+                  [void]$set.Add([int]$pr.ProcessId)
+                  $changed = $true
+                }
+              }
+            }
+            return ,$set
+          }
+
+          function Sanitize-WinFileName($rawName, $fallback) {
+            if ([string]::IsNullOrWhiteSpace($rawName)) { return $fallback }
+            $base = [System.IO.Path]::GetFileName($rawName)
+            $clean = [regex]::Replace($base, '[<>:"/\\|?*]', '_')
+            if ([string]::IsNullOrWhiteSpace($clean)) { return $fallback }
+            return $clean
+          }
+
+          function Stop-TrackedPids($rootPid, $destRoot, $prePids) {
+            $pids = Get-TrackedPids $rootPid $destRoot $prePids
+            foreach ($p in $pids) {
+              try { & taskkill /F /T /PID $p 2>$null | Out-Null } catch {}
+            }
+          }
+
+          # Branch 1: single_html
+          if ($env:PACKAGE_KIND -eq "single_html") {
+            $htmlName = Sanitize-WinFileName $env:ORIG_NAME $env:ASSET_NAME
+            $htmlDest = Join-Path $dest $htmlName
+            Copy-Item -LiteralPath $inFile -Destination $htmlDest -Force
+            $fileUrl = ([System.Uri]::new($htmlDest)).AbsoluteUri
+            $shotRes = Invoke-EdgeScreenshot $fileUrl (Join-Path $outDir "first_screen.png")
+            Write-Report @{
+              status = "COMPLETED"
+              package_kind = "single_html"
+              unicode_space_path_tested = $true
+              screenshot_status = $shotRes
+              issues = @()
+            }
+            exit 0
+          }
+
+          # Branch 2: exe_installer (.msi defaults to /qn /norestart when SILENT_ARGS omitted)
+          if ($env:PACKAGE_KIND -eq "exe_installer") {
+            $exeDest = Join-Path $dest $env:ASSET_NAME
+            $instExt = [System.IO.Path]::GetExtension($exeDest).ToLower()
+            $effectiveArgs = $env:SILENT_ARGS
+            if ([string]::IsNullOrWhiteSpace($effectiveArgs)) {
+              if ($instExt -eq ".msi") {
+                $effectiveArgs = "/qn /norestart"
+              } else {
+                Write-Report @{
+                  status = "UNCOVERED_GUI_INSTALLER"
+                  package_kind = "exe_installer"
+                  reason = "Interactive GUI installer wizard cannot be clicked automatically in headless cloud VM; pass --silent-args or test manually."
+                  issues = @()
+                }
+                exit 0
+              }
+            }
+            Copy-Item -LiteralPath $inFile -Destination $exeDest -Force
+            if ($instExt -eq ".msi") {
+              $msiLog = Join-Path $outDir "msi_verbose.log"
+              $h = Start-QAChild "C:\Windows\System32\msiexec.exe" "/i `"$exeDest`" $effectiveArgs /L*v `"$msiLog`"" $dest (Join-Path $outDir "installer_stdout.log") (Join-Path $outDir "installer_stderr.log")
+            } else {
+              $h = Start-QAChild $exeDest $effectiveArgs $dest (Join-Path $outDir "installer_stdout.log") (Join-Path $outDir "installer_stderr.log")
+            }
+            if (-not [string]::IsNullOrEmpty($h.StartError)) {
+              Write-Report @{
+                status = "INSTALLER_LAUNCH_FAILED"
+                package_kind = "exe_installer"
+                installer_ext = $instExt
+                silent_args = $effectiveArgs
+                start_error = $h.StartError
+                issues = @(@{ severity = "P0"; code = "WIN_LAUNCH_FAILED"; message = "Windows installer failed to start (possible architecture mismatch or corrupt file): $($h.StartError)" })
+              }
+              exit 0
+            }
+            $exited = $h.Proc.WaitForExit(60000)
+            $code = if ($exited) { $h.Proc.ExitCode } else { -1 }
+            if (-not $exited) { & taskkill /F /T /PID $h.Proc.Id 2>$null | Out-Null }
+            Close-QAHandle $h
+            $okCodes = @(0, 3010, 1641)
+            $instOk = $exited -and ($okCodes -contains $code)
+            $instIssues = @()
+            if (-not $instOk) {
+              $instIssues += @{ severity = "P0"; code = "WIN_INSTALLER_FAILED"; message = "Windows silent installer failed or timed out after 60s (exit_code=$code)" }
+            }
+            Write-Report @{
+              status = if ($instOk) { "COMPLETED" } else { "INSTALLER_FAILED_OR_TIMEOUT" }
+              package_kind = "exe_installer"
+              installer_ext = $instExt
+              silent_args = $effectiveArgs
+              exited_within_60s = $exited
+              exit_code = $code
+              issues = $instIssues
+            }
+            exit 0
+          }
+
+          # Branch 3: zip or portable_exe
+          if ($env:PACKAGE_KIND -ne "zip" -and $env:PACKAGE_KIND -ne "portable_exe") {
+            Write-Report @{
+              status = "UNSUPPORTED_KIND"
+              package_kind = $env:PACKAGE_KIND
+              reason = "Windows cloud workflow only supports zip / portable_exe / single_html / exe_installer."
+              issues = @()
+            }
+            exit 0
+          }
+
+          $appRoot = $dest
+          $entryFile = $null
+          if ($env:PACKAGE_KIND -eq "portable_exe") {
+            $exeName = Sanitize-WinFileName $env:ORIG_NAME $env:ASSET_NAME
+            if (-not $exeName.ToLower().EndsWith(".exe")) { $exeName = $env:ASSET_NAME }
+            $exeDest = Join-Path $dest $exeName
+            Copy-Item -LiteralPath $inFile -Destination $exeDest -Force
+            $entryFile = Get-Item -LiteralPath $exeDest
+          } else {
+            # Extract via PS5.1 powershell.exe with ErrorActionPreference=Stop
+            $env:QA_ZIP = $inFile
+            $env:QA_DEST = $dest
+            $unzipOut = & powershell.exe -NoProfile -Command '$ErrorActionPreference = "Stop"; Expand-Archive -LiteralPath $env:QA_ZIP -DestinationPath $env:QA_DEST -Force' 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              Write-Report @{
+                status = "UNZIP_FAILED"
+                package_kind = "zip"
+                unicode_space_path_tested = $true
+                error = ($unzipOut | Out-String).Trim()
+                issues = @(@{ severity = "P0"; code = "WIN_UNZIP_FAILED"; message = "Built-in Windows Expand-Archive failed to extract ZIP" })
+              }
+              exit 0
+            }
+
+            $topItems = @(Get-ChildItem -LiteralPath $dest | Where-Object { $_.Name -ne "__MACOSX" -and -not $_.Name.StartsWith(".") })
+            if ($topItems.Count -eq 1 -and $topItems[0].PSIsContainer) {
+              $appRoot = $topItems[0].FullName
+            }
+
+            if (-not [string]::IsNullOrWhiteSpace($env:REQ_ENTRY)) {
+              $cand1 = Join-Path $appRoot $env:REQ_ENTRY
+              $cand2 = Join-Path $dest $env:REQ_ENTRY
+              if (Test-Path -LiteralPath $cand1) { $entryFile = Get-Item -LiteralPath $cand1 }
+              elseif (Test-Path -LiteralPath $cand2) { $entryFile = Get-Item -LiteralPath $cand2 }
+            } else {
+              $files = @(Get-ChildItem -LiteralPath $appRoot -File | Where-Object {
+                $n = $_.Name.ToLower()
+                ($n.EndsWith(".bat") -or $n.EndsWith(".cmd") -or $n.EndsWith(".exe")) -and
+                ($n -notmatch "uninstall|unins\d+|remove|fix|firewall|repair|reset|vc_redist|crashhandler")
+              })
+              $scored = $files | Sort-Object {
+                $n = $_.Name.ToLower()
+                if ($n -match "^(01_|00_start|start|run|launch)" -or $_.Name -match "启动|点我|运行") { 0 }
+                elseif ($n.EndsWith(".bat") -or $n.EndsWith(".cmd")) { 1 }
+                else { 2 }
+              }, { $_.Name.Length }, { $_.Name }
+              $entryFile = $scored | Select-Object -First 1
+            }
+
+            if (-not $entryFile) {
+              Write-Report @{
+                status = "NO_ENTRY_FOUND"
+                package_kind = "zip"
+                app_root = $appRoot
+                reason = "No runnable .bat/.cmd/.exe entry found in package root."
+                issues = @(@{ severity = "P0"; code = "WIN_NO_ENTRY_FOUND"; message = "No runnable .bat/.cmd/.exe entry found in package root on Windows" })
+              }
+              exit 0
+            }
+          }
+
+          function Invoke-Entry($entryObj, $stdoutPath, $stderrPath) {
+            $ext = $entryObj.Extension.ToLower()
+            if ($ext -eq ".bat" -or $ext -eq ".cmd") {
+              return Start-QAChild "C:\Windows\System32\cmd.exe" "/d /c `"`"$($entryObj.FullName)`"`"" $appRoot $stdoutPath $stderrPath
+            } else {
+              return Start-QAChild $entryObj.FullName "" $appRoot $stdoutPath $stderrPath
+            }
+          }
+
+          $prePorts = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty LocalPort -Unique)
+          $prePids = @(Get-Process -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+
+          # Snapshot pre-existing logs/ offsets BEFORE run1 so stale packaged logs and h2 port conflicts never cause false P0
+          $appLogs = Join-Path $appRoot "logs"
+          $preLogSizes = @{}
+          if ((Test-Path -LiteralPath $appLogs) -and -not ((Get-Item -LiteralPath $appLogs).Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+            foreach ($lf0 in (Get-ChildItem -LiteralPath $appLogs -File -ErrorAction SilentlyContinue | Where-Object { -not ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) })) {
+              $preLogSizes[$lf0.FullName] = $lf0.Length
+            }
+          }
+
+          $out1 = Join-Path $outDir "run1_stdout.log"
+          $err1 = Join-Path $outDir "run1_stderr.log"
+          $h1 = Invoke-Entry $entryFile $out1 $err1
+          if (-not [string]::IsNullOrEmpty($h1.StartError)) {
+            Write-Report @{
+              status = "LAUNCH_FAILED"
+              package_kind = $env:PACKAGE_KIND
+              orig_name = $env:ORIG_NAME
+              unicode_space_path_tested = $true
+              zero_repo_token_job = $true
+              entry = $entryFile.Name
+              run1_exit = "LAUNCH_FAILED"
+              start_error = $h1.StartError
+              issues = @(@{ severity = "P0"; code = "WIN_LAUNCH_FAILED"; message = "Windows entry failed to start (e.g. ARM64/x64 arch mismatch or corrupt .exe): $($h1.StartError)" })
+            }
+            exit 0
+          }
+
+          $run1Exit = "RUNNING"
+          $detectedPort = $null
+          $httpStatus = ""
+          $screenshotStatus = "NOT_APPLICABLE"
+
+          for ($i = 0; $i -lt 35; $i++) {
+            Start-Sleep -Seconds 1
+            $tracked = Get-TrackedPids $h1.Proc.Id $dest $prePids
+            $newListen = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object {
+              $prePorts -notcontains $_.LocalPort
+            })
+            $conns = @($newListen | Where-Object { $tracked.Contains([int]$_.OwningProcess) })
+            if ($conns.Count -eq 0) {
+              $conns = @($newListen | Where-Object { [int]$_.OwningProcess -eq 4 })
+            }
+            if ($conns.Count -gt 0) {
+              $firstConn = $conns | Select-Object -First 1
+              $detectedPort = $firstConn.LocalPort
+              $probeHost = if ($firstConn.LocalAddress -in @("::1", "::")) { "[::1]" } else { "127.0.0.1" }
+              $probeUrl = "http://${probeHost}:${detectedPort}/"
+              try {
+                $resp = Invoke-WebRequest -Uri $probeUrl -UseBasicParsing -TimeoutSec 5
+                $httpStatus = "$($resp.StatusCode)"
+              } catch {
+                $sc = $null
+                try { $sc = [int]$_.Exception.Response.StatusCode } catch {}
+                if ($null -ne $sc) {
+                  $httpStatus = "$sc"
+                } elseif ($probeHost -eq "[::1]") {
+                  try {
+                    $probeUrl = "http://127.0.0.1:${detectedPort}/"
+                    $resp2 = Invoke-WebRequest -Uri $probeUrl -UseBasicParsing -TimeoutSec 5
+                    $httpStatus = "$($resp2.StatusCode)"
+                  } catch {
+                    $httpStatus = "HTTP_ERR: $($_.Exception.Message)"
+                  }
+                } else {
+                  $httpStatus = "HTTP_ERR: $($_.Exception.Message)"
+                }
+              }
+              $screenshotStatus = Invoke-EdgeScreenshot $probeUrl (Join-Path $outDir "first_screen.png")
+              break
+            }
+            if ($h1.Proc.HasExited) {
+              $aliveOrphans = @((Get-TrackedPids $h1.Proc.Id $dest $prePids).GetEnumerator() | Where-Object { $_ -ne $h1.Proc.Id })
+              if ($aliveOrphans.Count -eq 0) {
+                $run1Exit = "$($h1.Proc.ExitCode)"
+                break
+              }
+            }
+          }
+
+          # Scan ONLY run1 newly written bytes in logs/ BEFORE duplicate-launch h2 runs
+          $hasAppLogErrors = $false
+          if ((Test-Path -LiteralPath $appLogs) -and -not ((Get-Item -LiteralPath $appLogs).Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+            $logFilesRun1 = Get-ChildItem -LiteralPath $appLogs -File -ErrorAction SilentlyContinue | Where-Object { -not ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) }
+            foreach ($lf in $logFilesRun1) {
+              $startOff = if ($preLogSizes.ContainsKey($lf.FullName)) { [long]$preLogSizes[$lf.FullName] } else { 0L }
+              if ($lf.Length -le $startOff) { continue }
+              try {
+                $fs = [System.IO.File]::Open($lf.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                try {
+                  [void]$fs.Seek($startOff, [System.IO.SeekOrigin]::Begin)
+                  $sr = New-Object System.IO.StreamReader($fs)
+                  $newText = $sr.ReadToEnd()
+                  if ($newText -match "(?m)(Traceback \(most recent call last\)|ModuleNotFoundError|DLL load failed|Unhandled Exception|\[ERROR\]|^\s*ERROR[:\s])") {
+                    $hasAppLogErrors = $true
+                  }
+                } finally { $fs.Dispose() }
+              } catch {}
+            }
+          }
+
+          # Check visible MainWindowTitle of tracked GUI processes when no port was opened
+          $guiErrorDialogTitle = ""
+          if ($run1Exit -eq "RUNNING" -and $null -eq $detectedPort) {
+            $guiTracked = Get-TrackedPids $h1.Proc.Id $dest $prePids
+            foreach ($gpId in $guiTracked) {
+              try {
+                $gp = Get-Process -Id $gpId -ErrorAction SilentlyContinue
+                if ($gp -and -not [string]::IsNullOrWhiteSpace($gp.MainWindowTitle)) {
+                  if ($gp.MainWindowTitle -match "(?i)Unhandled exception|Fatal error|Failed to execute|JavaScript error|Application Error|严重错误") {
+                    $guiErrorDialogTitle = $gp.MainWindowTitle
+                    break
+                  }
+                }
+              } catch {}
+            }
+          }
+
+          $dupStatus = "SKIPPED"
+          $restartStatus = "SKIPPED"
+          $portReleased = $true
+
+          if ($run1Exit -eq "RUNNING" -or $null -ne $detectedPort) {
+            $pidsBeforeDup = [int[]](Get-TrackedPids $h1.Proc.Id $dest $prePids)
+            $h2 = Invoke-Entry $entryFile (Join-Path $outDir "dup_stdout.log") (Join-Path $outDir "dup_stderr.log")
+            if (-not [string]::IsNullOrEmpty($h2.StartError)) {
+              $dupStatus = "LAUNCH_FAILED"
+            } else {
+              $pidsAfterDup = @()
+              for ($dw = 0; $dw -lt 10; $dw++) {
+                Start-Sleep -Seconds 1
+                $pidsAfterDup = @((Get-TrackedPids $h2.Proc.Id $dest $prePids).GetEnumerator() | Where-Object { ($pidsBeforeDup -notcontains $_) -and ($_ -ne $h2.Proc.Id) })
+                if ($dw -ge 1 -and $h2.Proc.HasExited -and $pidsAfterDup.Count -eq 0) { break }
+              }
+              if ($h2.Proc.HasExited -and $pidsAfterDup.Count -eq 0) {
+                $dupStatus = "EXITED_$($h2.Proc.ExitCode)"
+              } else {
+                $dupStatus = "RUNNING_CONCURRENT"
+                foreach ($np in $pidsAfterDup) { try { & taskkill /F /T /PID $np 2>$null | Out-Null } catch {} }
+                if (-not $h2.Proc.HasExited) { try { & taskkill /F /T /PID $h2.Proc.Id 2>$null | Out-Null } catch {} }
+              }
+              Close-QAHandle $h2
+            }
+
+            Stop-TrackedPids $h1.Proc.Id $dest $prePids
+            Close-QAHandle $h1
+
+            if ($null -ne $detectedPort) {
+              $portReleased = $false
+              for ($w = 0; $w -lt 10; $w++) {
+                $still = Get-NetTCPConnection -State Listen -LocalPort $detectedPort -ErrorAction SilentlyContinue
+                if (-not $still) { $portReleased = $true; break }
+                Start-Sleep -Seconds 1
+              }
+            }
+
+            if ($portReleased) {
+              $h3 = Invoke-Entry $entryFile (Join-Path $outDir "restart_stdout.log") (Join-Path $outDir "restart_stderr.log")
+              if (-not [string]::IsNullOrEmpty($h3.StartError)) {
+                $restartStatus = "LAUNCH_FAILED"
+              } else {
+                Start-Sleep -Seconds 6
+                $tracked3 = Get-TrackedPids $h3.Proc.Id $dest $prePids
+                if (-not $h3.Proc.HasExited -or $tracked3.Count -gt 1) {
+                  $restartStatus = "RUNNING_OK"
+                } else {
+                  $restartStatus = "EXITED_$($h3.Proc.ExitCode)"
+                }
+                Stop-TrackedPids $h3.Proc.Id $dest $prePids
+                Close-QAHandle $h3
+              }
+            } else {
+              $restartStatus = "SKIPPED_PORT_NOT_RELEASED"
+            }
+          } else {
+            Stop-TrackedPids $h1.Proc.Id $dest $prePids
+            Close-QAHandle $h1
+          }
+
+          $out1Text = if (Test-Path $out1) { Get-Content -Raw -LiteralPath $out1 -ErrorAction SilentlyContinue } else { "" }
+          $err1Text = if (Test-Path $err1) { Get-Content -Raw -LiteralPath $err1 -ErrorAction SilentlyContinue } else { "" }
+          $pauseDetected = ($out1Text -match "Press any key|请按任意键") -or ($err1Text -match "Press any key|请按任意键")
+
+          if ((Test-Path -LiteralPath $appLogs) -and -not ((Get-Item -LiteralPath $appLogs).Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+            $dstLogs = Join-Path $outDir "app_logs"
+            New-Item -ItemType Directory -Force -Path $dstLogs | Out-Null
+            $logFiles = Get-ChildItem -LiteralPath $appLogs -File -ErrorAction SilentlyContinue | Where-Object { -not ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) }
+            foreach ($lf in $logFiles) {
+              Copy-Item -LiteralPath $lf.FullName -Destination (Join-Path $dstLogs $lf.Name) -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          $winIssues = @()
+          if ($run1Exit -ne "RUNNING" -and $run1Exit -ne "0" -and $null -eq $detectedPort) {
+            $winIssues += @{ severity = "P0"; code = "WIN_RUN_CRASHED"; message = "Windows VM first launch exited abnormally (exit=$run1Exit) with no listening port (see run1_stderr.log)" }
+          }
+          if ($null -ne $detectedPort -and ($httpStatus.StartsWith("HTTP_ERR") -or ($httpStatus -match "^5\d\d$"))) {
+            $winIssues += @{ severity = "P0"; code = "WIN_HTTP_FAILED"; message = "Service listened on port $detectedPort but HTTP probe failed ($httpStatus)" }
+          }
+          if (-not $portReleased) {
+            $winIssues += @{ severity = "P0"; code = "WIN_PORT_NOT_RELEASED"; message = "Port $detectedPort was not released after shutdown; restarting will collide" }
+          }
+          if ($restartStatus -ne "RUNNING_OK" -and $restartStatus -ne "SKIPPED") {
+            $winIssues += @{ severity = "P0"; code = "WIN_RESTART_FAILED"; message = "Windows restart idempotency test failed ($restartStatus)" }
+          }
+          if ($hasAppLogErrors) {
+            $winIssues += @{ severity = "P0"; code = "WIN_APP_LOG_ERRORS"; message = "Fatal error/Traceback detected in newly written logs/ during first launch" }
+          }
+          if (-not [string]::IsNullOrEmpty($guiErrorDialogTitle)) {
+            $winIssues += @{ severity = "P0"; code = "WIN_GUI_ERROR_DIALOG"; message = "GUI error dialog window detected: $guiErrorDialogTitle" }
+          }
+
+          Write-Report @{
+            status = "COMPLETED"
+            package_kind = $env:PACKAGE_KIND
+            orig_name = $env:ORIG_NAME
+            unicode_space_path_tested = $true
+            zero_repo_token_job = $true
+            entry = $entryFile.Name
+            run1_exit = $run1Exit
+            pause_prompt_detected = $pauseDetected
+            has_app_log_errors = $hasAppLogErrors
+            gui_error_dialog_title = $guiErrorDialogTitle
+            detected_port = $detectedPort
+            http_status = $httpStatus
+            screenshot_status = $screenshotStatus
+            duplicate_launch_status = $dupStatus
+            port_released_before_restart = $portReleased
+            restart_status = $restartStatus
+            issues = $winIssues
+            uncovered_notes = @(
+              "windows-latest preinstalls VC++, .NET, JRE, Python/Node in registry/System32",
+              "Administrator without UAC, en-US CP1252 locale, no MOTW, Defender real-time off"
+            )
+          }
+          exit 0
+
+      - name: Upload QA evidence artifact (always, 1-day retention)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: grandma-qa-win-${{ inputs.run_uuid }}
+          path: ${{ runner.temp }}/qa_out
+          retention-days: 1
+          if-no-files-found: warn

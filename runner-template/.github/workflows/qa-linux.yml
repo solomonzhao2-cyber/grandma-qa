@@ -1,0 +1,144 @@
+name: Grandma QA Linux Cleanroom (x86_64 Docker)
+run-name: "grandma-qa-linux-${{ inputs.run_uuid }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        required: true
+        type: string
+      asset_name:
+        required: true
+        type: string
+      orig_name:
+        required: false
+        type: string
+        default: ""
+      run_uuid:
+        required: true
+        type: string
+      package_kind:
+        required: true
+        type: string
+        default: "zip"
+      entry:
+        required: false
+        type: string
+        default: ""
+      silent_args:
+        required: false
+        type: string
+        default: ""
+
+jobs:
+  # Job 1: Holds contents: write ONLY to checkout the trusted inner harness,
+  # download the ephemeral draft asset, immediately delete the draft release,
+  # and hand both off to the zero-permission Job 2.
+  stage-input:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Sparse-checkout trusted Linux inner harness
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/linux_inner_qa.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Download draft asset and immediately delete draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          ASSET_NAME: ${{ inputs.asset_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/qa_stage/payload" "$RUNNER_TEMP/qa_stage/harness"
+          trap 'gh release delete "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --yes >/dev/null 2>&1 || true' EXIT
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$ASSET_NAME" --dir "$RUNNER_TEMP/qa_stage/payload"
+          test -f "$RUNNER_TEMP/qa_stage/payload/$ASSET_NAME"
+          cp scripts/linux_inner_qa.sh "$RUNNER_TEMP/qa_stage/harness/linux_inner_qa.sh"
+          chmod +x "$RUNNER_TEMP/qa_stage/harness/linux_inner_qa.sh"
+
+      - name: Hand off payload and trusted harness to zero-permission Linux Docker job
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-in-${{ inputs.run_uuid }}
+          path: ${{ runner.temp }}/qa_stage
+          retention-days: 1
+
+  # Job 2: Zero-permission true x86_64 ubuntu:24.04 offline non-root Docker cleanroom
+  linux-qa:
+    needs: stage-input
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - name: Fetch staged payload and trusted harness
+        uses: actions/download-artifact@v4
+        with:
+          name: qa-in-${{ inputs.run_uuid }}
+          path: ${{ runner.temp }}/qa_stage
+
+      - name: Run package inside clean ubuntu:24.04 Docker container (true x86_64, zero token)
+        shell: bash
+        env:
+          ASSET_NAME: ${{ inputs.asset_name }}
+          PACKAGE_KIND: ${{ inputs.package_kind }}
+          REQ_ENTRY: ${{ inputs.entry }}
+        run: |
+          set -euo pipefail
+          IN_FILE="$RUNNER_TEMP/qa_stage/payload/$ASSET_NAME"
+          HARNESS="$RUNNER_TEMP/qa_stage/harness/linux_inner_qa.sh"
+          chmod +x "$HARNESS"
+          STAGE_DIR="$RUNNER_TEMP/stage_ro"
+          OUT_DIR="$RUNNER_TEMP/qa_out"
+          mkdir -p "$STAGE_DIR" "$OUT_DIR"
+
+          STAGE_MODE="dir"
+          if [[ "$PACKAGE_KIND" == "zip" ]]; then
+            if ! /usr/bin/unzip -q -o "$IN_FILE" -d "$STAGE_DIR" </dev/null; then
+              printf '{"status":"EXTRACT_FAILED","package_kind":"zip","issues":[{"severity":"P0","code":"LINUX_EXTRACT_FAILED","message":"Failed to extract ZIP archive on cloud Linux runner"}]}\n' > "$OUT_DIR/linux_report.json"
+              exit 0
+            fi
+          elif [[ "$PACKAGE_KIND" == "tar_xz" ]]; then
+            if ! tar -xf "$IN_FILE" -C "$STAGE_DIR"; then
+              printf '{"status":"EXTRACT_FAILED","package_kind":"tar_xz","issues":[{"severity":"P0","code":"LINUX_EXTRACT_FAILED","message":"Failed to extract TAR.XZ archive on cloud Linux runner"}]}\n' > "$OUT_DIR/linux_report.json"
+              exit 0
+            fi
+          elif [[ "$PACKAGE_KIND" == "tar_gz" ]]; then
+            cp "$IN_FILE" "$STAGE_DIR/pkg_archive.tar"
+            STAGE_MODE="tar"
+          else
+            printf '{"status":"UNSUPPORTED_KIND","package_kind":"%s","issues":[]}\n' "$PACKAGE_KIND" > "$OUT_DIR/linux_report.json"
+            exit 0
+          fi
+
+          docker run --rm \
+            --network none \
+            --pids-limit 256 \
+            --memory 1g \
+            -e "QA_STAGE_MODE=$STAGE_MODE" \
+            -e "QA_ENTRY=$REQ_ENTRY" \
+            -e "QA_BASELINE=ubuntu:24.04-x86_64-cloud-docker-nonroot" \
+            -e "QA_PLATFORM=linux/amd64" \
+            -e "QA_NETWORK=none" \
+            -e "QA_ZERO_TOKEN=true" \
+            -e "QA_HOST_UID=$(id -u)" \
+            -e "QA_HOST_GID=$(id -g)" \
+            -v "$STAGE_DIR:/qa_in:ro" \
+            -v "$OUT_DIR:/qa_out:rw" \
+            -v "$HARNESS:/qa_harness.sh:ro" \
+            ubuntu:24.04 \
+            /bin/bash /qa_harness.sh
+
+      - name: Upload QA evidence artifact (always, 1-day retention)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: grandma-qa-linux-${{ inputs.run_uuid }}
+          path: ${{ runner.temp }}/qa_out
+          retention-days: 1
+          if-no-files-found: warn
