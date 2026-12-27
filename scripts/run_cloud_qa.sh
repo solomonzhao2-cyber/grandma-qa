@@ -14,6 +14,7 @@ OUT_DIR=""
 CONFIRMED="false"
 ALLOW_LARGE="false"
 MAX_MB=500
+WATCH_TIMEOUT_SEC="${GRANDMA_QA_WATCH_TIMEOUT:-900}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -22,6 +23,7 @@ while [[ $# -gt 0 ]]; do
     --silent-args) SILENT_ARGS="$2"; shift 2 ;;
     --repo) REPO="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
+    --watch-timeout) WATCH_TIMEOUT_SEC="$2"; shift 2 ;;
     --yes) CONFIRMED="true"; shift ;;
     --allow-large) ALLOW_LARGE="true"; shift ;;
     *)
@@ -323,9 +325,39 @@ if [[ -z "$RUN_ID" ]]; then
 fi
 
 ACTIVE_RUN_ID="$RUN_ID"
-echo "[grandma-qa] Watching cloud run $RUN_ID..."
+echo "[grandma-qa] Watching cloud run $RUN_ID (timeout=${WATCH_TIMEOUT_SEC}s)..."
 WATCH_RC=0
-gh run watch "$RUN_ID" --repo "$REPO" --exit-status >/dev/null 2>&1 || WATCH_RC=$?
+WATCH_TIMED_OUT="false"
+python3 - "$RUN_ID" "$REPO" "$WATCH_TIMEOUT_SEC" <<'PY' || WATCH_RC=$?
+import os, signal, subprocess, sys
+run_id, repo, timeout_s = sys.argv[1], sys.argv[2], int(sys.argv[3])
+proc = subprocess.Popen(
+    ["gh", "run", "watch", run_id, "--repo", repo, "--exit-status"],
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    start_new_session=True,
+)
+try:
+    sys.exit(proc.wait(timeout=timeout_s))
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    sys.exit(124)
+PY
+if [[ "$WATCH_RC" -eq 124 ]]; then
+  WATCH_TIMED_OUT="true"
+  echo "[WARN] gh run watch timed out after ${WATCH_TIMEOUT_SEC}s; cancelling cloud run $RUN_ID..." >&2
+  gh run cancel "$RUN_ID" --repo "$REPO" >/dev/null 2>&1 || true
+fi
 
 # 6. Download ONLY the QA output evidence artifact into fresh temp subdir first
 OUT_ART_NAME="grandma-qa-${TARGET_OS/windows/win}-${RUN_UUID}"
@@ -362,9 +394,9 @@ for _ in 1 2 3; do
 done
 ACTIVE_RUN_ID=""
 
-python3 - "$OUT_DIR" "$REPO" "$WF_FILE" "$RUN_UUID" "$RUN_ID" "$WATCH_RC" "$DL_OK" "$ART_PURGED" "$RUN_DELETED" "$PACKAGE_KIND" "$SIZE_MB" "$ORIG_NAME" <<'PY'
+python3 - "$OUT_DIR" "$REPO" "$WF_FILE" "$RUN_UUID" "$RUN_ID" "$WATCH_RC" "$WATCH_TIMED_OUT" "$DL_OK" "$ART_PURGED" "$RUN_DELETED" "$PACKAGE_KIND" "$SIZE_MB" "$ORIG_NAME" <<'PY'
 import json, pathlib, sys
-out_dir, repo, wf, uuid_, run_id, rc, dl_ok, art_p, run_del, kind, size_mb, orig_name = sys.argv[1:13]
+out_dir, repo, wf, uuid_, run_id, rc, timed_out, dl_ok, art_p, run_del, kind, size_mb, orig_name = sys.argv[1:14]
 meta = {
     "repo": repo,
     "workflow": wf,
@@ -372,6 +404,7 @@ meta = {
     "run_uuid": uuid_,
     "run_id": run_id,
     "workflow_exit_code": int(rc),
+    "watch_timed_out": timed_out == "true",
     "artifact_downloaded": dl_ok == "true",
     "cloud_artifacts_purged": int(art_p),
     "cloud_run_deleted": run_del == "true",
@@ -382,6 +415,10 @@ meta = {
 (pathlib.Path(out_dir) / "cloud_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 print(json.dumps(meta, ensure_ascii=False, indent=2))
 PY
+if [[ "$WATCH_TIMED_OUT" == "true" ]]; then
+  echo "[ERROR] Cloud QA run $RUN_ID exceeded ${WATCH_TIMEOUT_SEC}s watch timeout and was cancelled." >&2
+  exit 124
+fi
 if [[ "$DL_OK" != "true" ]]; then
   echo "[ERROR] Failed to download QA evidence artifact ($OUT_ART_NAME) from cloud run $RUN_ID." >&2
   exit 1

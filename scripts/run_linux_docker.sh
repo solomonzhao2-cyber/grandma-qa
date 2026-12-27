@@ -13,6 +13,7 @@ PLATFORM="linux/amd64"
 NETWORK="none"
 ENTRY=""
 TIMEOUT_SEC=35
+OUTER_TIMEOUT_SEC=""
 OUT_DIR=""
 IMAGE="ubuntu:24.04"
 
@@ -22,6 +23,7 @@ while [[ $# -gt 0 ]]; do
     --network) NETWORK="$2"; shift 2 ;;
     --entry) ENTRY="$2"; shift 2 ;;
     --timeout) TIMEOUT_SEC="$2"; shift 2 ;;
+    --outer-timeout) OUTER_TIMEOUT_SEC="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     --image) IMAGE="$2"; shift 2 ;;
     *)
@@ -29,6 +31,13 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ -z "$OUTER_TIMEOUT_SEC" ]]; then
+  OUTER_TIMEOUT_SEC=$(( TIMEOUT_SEC * 3 + 90 ))
+  if (( OUTER_TIMEOUT_SEC < 180 )); then
+    OUTER_TIMEOUT_SEC=180
+  fi
+fi
 
 if [[ -z "$PKG" || ! -e "$PKG" ]]; then
   echo "Usage: $0 <package_path> [--platform linux/amd64|linux/arm64] [--network none|bridge] [--entry relpath] [--timeout 35] [--out-dir dir]" >&2
@@ -136,32 +145,58 @@ else
   exit 0
 fi
 
-# 4. Run container (resource-bounded; pass HOST_UID/HOST_GID so Linux hosts own output files cleanly)
+# 4. Run container (resource-bounded + outer timeout guard; pass HOST_UID/HOST_GID so Linux hosts own output files cleanly)
 DOCKER_RC=0
-docker run --rm \
-  --name "$CONTAINER_NAME" \
-  --platform "$PLATFORM" \
-  --network "$NETWORK" \
-  --pids-limit 256 \
-  --memory 1g \
-  -e "QA_STAGE_MODE=$STAGE_MODE" \
-  -e "QA_ENTRY=$ENTRY" \
-  -e "QA_TIMEOUT=$TIMEOUT_SEC" \
-  -e "QA_BASELINE=ubuntu:24.04-minimal-nonroot" \
-  -e "QA_PLATFORM=$PLATFORM" \
-  -e "QA_NETWORK=$NETWORK" \
-  -e "QA_ZERO_TOKEN=false" \
-  -e "QA_HOST_UID=$(id -u)" \
-  -e "QA_HOST_GID=$(id -g)" \
-  -v "$STAGE_DIR:/qa_in:ro" \
-  -v "$OUT_DIR:/qa_out:rw" \
-  -v "$INNER_HARNESS:/qa_harness.sh:ro" \
-  "$IMAGE" \
-  /bin/bash /qa_harness.sh || DOCKER_RC=$?
+python3 - "$OUTER_TIMEOUT_SEC" "$CONTAINER_NAME" \
+  docker run --rm \
+    --name "$CONTAINER_NAME" \
+    --platform "$PLATFORM" \
+    --network "$NETWORK" \
+    --pids-limit 256 \
+    --memory 1g \
+    -e "QA_STAGE_MODE=$STAGE_MODE" \
+    -e "QA_ENTRY=$ENTRY" \
+    -e "QA_TIMEOUT=$TIMEOUT_SEC" \
+    -e "QA_BASELINE=ubuntu:24.04-minimal-nonroot" \
+    -e "QA_PLATFORM=$PLATFORM" \
+    -e "QA_NETWORK=$NETWORK" \
+    -e "QA_ZERO_TOKEN=false" \
+    -e "QA_HOST_UID=$(id -u)" \
+    -e "QA_HOST_GID=$(id -g)" \
+    -v "$STAGE_DIR:/qa_in:ro" \
+    -v "$OUT_DIR:/qa_out:rw" \
+    -v "$INNER_HARNESS:/qa_harness.sh:ro" \
+    "$IMAGE" \
+    /bin/bash /qa_harness.sh <<'PY' || DOCKER_RC=$?
+import os, signal, subprocess, sys
+outer_timeout = int(sys.argv[1])
+container_name = sys.argv[2]
+cmd = sys.argv[3:]
+proc = subprocess.Popen(cmd, start_new_session=True)
+try:
+    sys.exit(proc.wait(timeout=outer_timeout))
+except subprocess.TimeoutExpired:
+    subprocess.run(["docker", "rm", "-f", container_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    sys.exit(124)
+PY
 
 # Host-side defense-in-depth: strip any symlinks in OUT_DIR before reading
 find "$OUT_DIR" -type l -delete 2>/dev/null || true
-if [[ -f "$OUT_DIR/linux_report.json" && ! -L "$OUT_DIR/linux_report.json" ]]; then
+if [[ "$DOCKER_RC" -eq 124 ]]; then
+  write_status "CONTAINER_TIMEOUT" "Linux container exceeded outer timeout (${OUTER_TIMEOUT_SEC}s) and was forcibly removed." "LINUX_CONTAINER_TIMEOUT"
+  exit 124
+elif [[ -f "$OUT_DIR/linux_report.json" && ! -L "$OUT_DIR/linux_report.json" ]]; then
   cat "$OUT_DIR/linux_report.json"
 else
   write_status "HARNESS_FAILED" "Linux container exited with code ${DOCKER_RC} without producing linux_report.json." "LINUX_HARNESS_FAILED"

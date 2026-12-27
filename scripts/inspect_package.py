@@ -66,10 +66,15 @@ SECRET_PATTERNS = [
     ("SLACK_TOKEN", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b")),
     ("AWS_ACCESS_KEY", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("PRIVATE_KEY_PEM", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----\r?\n[A-Za-z0-9+/=]{16,}")),
+    ("DB_CONN_STRING", re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss|amqp)://[^/\s:@\"']+:([^/\s@\"']{4,})@[^/\s\"']+")),
+    ("JWT_TOKEN", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{16,}\b")),
+    ("NPMRC_AUTH_TOKEN", re.compile(r"(?m)(?://[^/\s]+/:_authToken\s*=\s*|^\s*_authToken\s*=\s*|^\s*_auth\s*=\s*)([A-Za-z0-9_./+=-]{12,})")),
 ]
 
 AWS_EXAMPLE_KEYS = {"AKIAIOSFODNN7EXAMPLE"}
+JWT_EXAMPLE_SIGS = {"SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"}
 OPENAI_PLACEHOLDER_HINTS = ("your", "example", "placeholder", "sample", "dummy", "test", "xxx", "fake", "token", "here")
+CRED_PLACEHOLDER_HINTS = ("pass", "password", "your", "example", "placeholder", "changeme", "secret", "dummy", "test", "xxx", "fake", "sample", "${", "{{", "<", ">", "****")
 CLT_SHIM_CMD_PATTERN = re.compile(
     r"(?:^|[;&|(!`]\s*|\b(?:then|do|else|exec|nohup|env)\s+)"
     r"(?:/usr/bin/(?:env\s+)?)?(python3?|pip3?|git|make|cc|clang)(?=\s|$|[;)&|])"
@@ -97,6 +102,11 @@ LAN_IP_PATTERN = re.compile(
 )
 
 ILLEGAL_WIN_CHARS = set('<>:"|?*')
+WIN_RESERVED_DEVICE_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+}
 MAX_READ_BYTES = 1024 * 1024  # 1MB hard cap for safe static reads
 
 
@@ -854,6 +864,8 @@ def main() -> int:
         git_leaks = []
         win_utf8_missing = []
         win_illegal_chars = []
+        win_reserved_names = []
+        win_trailing_space_dot = []
         win_symlinks = []
         win_long_paths = []
         win_foreign_libs = []
@@ -884,12 +896,25 @@ def main() -> int:
             if ".git" in parts:
                 git_leaks.append(p)
 
-            # Windows archive & directory metadata rules (UTF-8 flag is ZIP-only; illegal chars/symlinks/long paths apply to directories too!)
+            # Windows archive & directory metadata rules (UTF-8 flag is ZIP-only; illegal chars/reserved names/trailing space-dot/symlinks/long paths apply to directories too!)
             if target in ("windows", "multi") and pkg_kind in ("zip", "directory"):
                 if pkg_kind == "zip" and not raw_p.isascii() and not (e["flag_bits"] & 0x0800):
                     win_utf8_missing.append(p)
                 if any(c in ILLEGAL_WIN_CHARS for c in p):
                     win_illegal_chars.append(p)
+                for seg in parts:
+                    if not seg or seg in {".", "..", "__MACOSX"}:
+                        continue
+                    stem = seg.split(".", 1)[0].upper()
+                    if stem in WIN_RESERVED_DEVICE_NAMES:
+                        win_reserved_names.append(p)
+                        break
+                for seg in parts:
+                    if not seg or seg in {".", "..", "__MACOSX"}:
+                        continue
+                    if seg.endswith((" ", ".")):
+                        win_trailing_space_dot.append(p)
+                        break
                 if e["is_symlink"]:
                     win_symlinks.append(p)
                 if len(p) >= 180:
@@ -950,7 +975,9 @@ def main() -> int:
 
             # Universal secret scan (never echoes raw secret values!)
             for s_name, s_pat in SECRET_PATTERNS:
-                if s_name == "OPENAI_OR_API_KEY" and (base_low in ENV_WHITELIST_NAMES or ext in {".css", ".scss", ".less"}):
+                if s_name in {"OPENAI_OR_API_KEY", "DB_CONN_STRING", "JWT_TOKEN", "NPMRC_AUTH_TOKEN"} and base_low in ENV_WHITELIST_NAMES:
+                    continue
+                if s_name == "OPENAI_OR_API_KEY" and ext in {".css", ".scss", ".less"}:
                     continue
                 matched = False
                 for m_sec in s_pat.finditer(text_s):
@@ -961,11 +988,23 @@ def main() -> int:
                         v_low = val.lower()
                         if any(h in v_low for h in OPENAI_PLACEHOLDER_HINTS) or not any(ch.isdigit() for ch in val):
                             continue
+                    elif s_name == "DB_CONN_STRING":
+                        pwd = m_sec.group(1).lower()
+                        if any(h in pwd for h in CRED_PLACEHOLDER_HINTS):
+                            continue
+                    elif s_name == "JWT_TOKEN":
+                        sig = val.rsplit(".", 1)[-1]
+                        if sig in JWT_EXAMPLE_SIGS:
+                            continue
+                    elif s_name == "NPMRC_AUTH_TOKEN":
+                        tok = m_sec.group(1).lower()
+                        if any(h in tok for h in CRED_PLACEHOLDER_HINTS):
+                            continue
                     matched = True
                     break
                 if matched:
-                    if in_vendor_test and s_name == "PRIVATE_KEY_PEM":
-                        add_issue("INFO", f"VENDOR_TEST_{s_name}", f"Test fixture private key inside third-party test dir ({s_name}): {p}", path=p)
+                    if in_vendor_test and s_name in {"PRIVATE_KEY_PEM", "JWT_TOKEN"}:
+                        add_issue("INFO", f"VENDOR_TEST_{s_name}", f"Test fixture credential inside third-party test dir ({s_name}): {p}", path=p)
                     else:
                         add_issue("P0", f"SECRET_LEAK_{s_name}", f"Potential plaintext secret/private key detected ({s_name}): {p}", path=p)
 
@@ -1083,6 +1122,10 @@ def main() -> int:
             add_issue("P0", "ZIP_MISSING_UTF8_FLAG", f"ZIP non-ASCII filenames lack UTF-8 0x0800 flag ({len(win_utf8_missing)} entries, e.g. {win_utf8_missing[:3]}); Windows Explorer may garble or fail extraction")
         if win_illegal_chars:
             add_issue("P0", "WIN_ILLEGAL_CHAR", f"Filename contains Windows-illegal characters (e.g. {win_illegal_chars[:3]})")
+        if win_reserved_names:
+            add_issue("P0", "WIN_RESERVED_DEVICE_NAME", f"Path uses Windows reserved DOS device name (CON/PRN/AUX/NUL/COM1-9/LPT1-9, e.g. {win_reserved_names[:3]}); extraction fails on Windows")
+        if win_trailing_space_dot:
+            add_issue("P0", "WIN_TRAILING_SPACE_OR_DOT", f"Path segment ends with space or dot (e.g. {win_trailing_space_dot[:3]}); Windows Explorer cannot extract or delete cleanly")
         if win_symlinks:
             add_issue("P0", "WIN_SYMLINK_IN_ZIP", f"Windows package contains symlinks (e.g. {win_symlinks[:3]}); extraction may fail for non-admin users")
         if win_long_paths:

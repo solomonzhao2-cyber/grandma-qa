@@ -105,12 +105,62 @@ PY
 
 PGIDS=()
 DMG_MNT=""
+
+collect_tree_pids() {
+  local root_pgid="$1"
+  [[ -z "$root_pgid" ]] && return 0
+  "$HOST_PY" - "$root_pgid" <<'PY' 2>/dev/null || true
+import subprocess, sys
+root = int(sys.argv[1])
+out = subprocess.check_output(["ps", "-axo", "pid=,ppid=,pgid="], text=True)
+children = {}
+pgid_members = set()
+all_pids = set()
+for line in out.splitlines():
+    parts = line.split()
+    if len(parts) < 3:
+        continue
+    try:
+        pid, ppid, pgid = int(parts[0]), int(parts[1]), int(parts[2])
+    except ValueError:
+        continue
+    all_pids.add(pid)
+    children.setdefault(ppid, []).append(pid)
+    if pgid == root or pid == root:
+        pgid_members.add(pid)
+
+seen = set()
+stack = list(pgid_members)
+if root in all_pids:
+    stack.append(root)
+while stack:
+    cur = stack.pop()
+    if cur in seen:
+        continue
+    seen.add(cur)
+    for ch in children.get(cur, ()):
+        if ch not in seen:
+            stack.append(ch)
+for p in sorted(seen):
+    print(p)
+PY
+}
+
 kill_pgid() {
   local pgid="$1"
   [[ -z "$pgid" ]] && return 0
+  local tree_pids pid
+  tree_pids="$(collect_tree_pids "$pgid")"
   kill -TERM -- "-$pgid" 2>/dev/null || kill -TERM "$pgid" 2>/dev/null || true
+  for pid in $tree_pids; do
+    kill -TERM "$pid" 2>/dev/null || true
+  done
   sleep 1
+  tree_pids="$(collect_tree_pids "$pgid")"
   kill -KILL -- "-$pgid" 2>/dev/null || kill -KILL "$pgid" 2>/dev/null || true
+  for pid in $tree_pids; do
+    kill -KILL "$pid" 2>/dev/null || true
+  done
 }
 
 cleanup() {
@@ -223,7 +273,7 @@ if command -v otool >/dev/null 2>&1; then
         echo "$leaks" >> "$OTOOL_LEAKS"
       fi
     fi
-  done < <(find "$APP_ROOT" -type f ! -path '*/.git/*' ! -path '*/__MACOSX/*' ! -name '.DS_Store' ! -name '._*' \( -perm +111 -o -name '*.dylib' -o -name '*.so' \) 2>/dev/null | head -n 500)
+  done < <(find "$APP_ROOT" -type f ! -path '*/.git/*' ! -path '*/__MACOSX/*' ! -name '.DS_Store' ! -name '._*' \( -perm +111 -o -name '*.dylib' -o -name '*.so' \) 2>/dev/null)
 fi
 
 # 2. Platform-filtered entry selection (runnable apps/scripts beat static .html; never follow symlinks)
@@ -488,7 +538,14 @@ fi
 list_ports() {
   local pgid="${1:-}"
   if [[ -n "$pgid" ]]; then
-    lsof -nP -a -g "$pgid" -iTCP -sTCP:LISTEN 2>/dev/null | awk 'NR>1 && $NF=="(LISTEN)" {split($(NF-1),a,":"); p=a[length(a)]; if (p ~ /^[0-9]+$/) print p}' | LC_ALL=C sort -u || true
+    {
+      lsof -nP -a -g "$pgid" -iTCP -sTCP:LISTEN 2>/dev/null || true
+      local tree_csv
+      tree_csv="$(collect_tree_pids "$pgid" | paste -sd, -)"
+      if [[ -n "$tree_csv" ]]; then
+        lsof -nP -a -p "$tree_csv" -iTCP -sTCP:LISTEN 2>/dev/null || true
+      fi
+    } | awk '$NF=="(LISTEN)" {split($(NF-1),a,":"); p=a[length(a)]; if (p ~ /^[0-9]+$/) print p}' | LC_ALL=C sort -u || true
   else
     lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk 'NR>1 && $NF=="(LISTEN)" {split($(NF-1),a,":"); p=a[length(a)]; if (p ~ /^[0-9]+$/) print p}' | LC_ALL=C sort -u || true
   fi
@@ -496,7 +553,13 @@ list_ports() {
 
 pgid_alive() {
   local pgid="$1"
-  ps -axo pid=,pgid=,stat= 2>/dev/null | awk -v g="$pgid" '($1 == g || $2 == g) && $3 !~ /^Z/ { found=1; exit } END { exit !found }'
+  if ps -axo pid=,pgid=,stat= 2>/dev/null | awk -v g="$pgid" '($1 == g || $2 == g) && $3 !~ /^Z/ { found=1; exit } END { exit !found }'; then
+    return 0
+  fi
+  local tree_csv
+  tree_csv="$(collect_tree_pids "$pgid" | paste -sd, -)"
+  [[ -z "$tree_csv" ]] && return 1
+  ps -o pid=,stat= -p "$tree_csv" 2>/dev/null | awk '$2 !~ /^Z/ { found=1; exit } END { exit !found }'
 }
 
 PORTS_BEFORE="$WORK_BASE/ports_before.txt"

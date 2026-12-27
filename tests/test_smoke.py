@@ -167,6 +167,55 @@ def test_macos_clt_shim_detection() -> None:
         print("PASS: macOS Xcode CLT shim shebang detected as P0")
 
 
+def test_windows_reserved_names_trailing_and_extended_secrets() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        z = pathlib.Path(td) / "win_edge_and_secrets.zip"
+        fake_db = "postgres://admin:S3cr3tPr0d99@db.prod.internal:5432/orders"
+        fake_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyXzEyMzQ1NiJ9.aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456"
+        fake_npm = "//registry.npmjs.org/:_authToken=npm_9x8y7z6w5v4u3t2s1r0q"
+        with zipfile.ZipFile(z, "w") as zf:
+            add_zip_file(zf, "App/01_START.bat", b"@echo off\r\necho ok\r\n")
+            add_zip_file(zf, "App/CON.txt", b"reserved device name\r\n")
+            add_zip_file(zf, "App/notes. ", b"trailing space\r\n")
+            add_zip_file(zf, "App/cfg.py", f'DB = "{fake_db}"\nJWT = "{fake_jwt}"\n'.encode("utf-8"))
+            add_zip_file(zf, "App/.npmrc", f"{fake_npm}\n".encode("utf-8"))
+        rep = run_inspect(z)
+        codes = {i["code"] for i in rep["issues"]}
+        for expected in (
+            "WIN_RESERVED_DEVICE_NAME",
+            "WIN_TRAILING_SPACE_OR_DOT",
+            "SECRET_LEAK_DB_CONN_STRING",
+            "SECRET_LEAK_JWT_TOKEN",
+            "SECRET_LEAK_NPMRC_AUTH_TOKEN",
+        ):
+            assert expected in codes, f"Missing expected {expected}; got {sorted(codes)}"
+        raw_rep = json.dumps(rep)
+        for sec in (fake_db, fake_jwt, fake_npm):
+            assert sec not in raw_rep, "Raw secret echoed in report!"
+
+        # Placeholder DB URL & jwt.io example must NOT false-positive
+        z_ok = pathlib.Path(td) / "win_edge_clean.zip"
+        with zipfile.ZipFile(z_ok, "w") as zf:
+            add_zip_file(zf, "App/01_START.bat", b"@echo off\r\necho ok\r\n")
+            add_zip_file(
+                zf,
+                "App/README.txt",
+                b"Extract all first. Allow SmartScreen More Info -> Run Anyway. Send logs on error.\r\n",
+            )
+            add_zip_file(
+                zf,
+                "App/example.py",
+                (
+                    'DB = "postgres://user:password@localhost:5432/dev"\n'
+                    'JWT = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"\n'
+                ).encode("utf-8"),
+            )
+            add_zip_file(zf, "App/.npmrc", b"registry=https://registry.npmmirror.com\n//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n")
+        rep_ok = run_inspect(z_ok)
+        assert rep_ok["summary"]["p0"] == 0, rep_ok["issues"]
+        print("PASS: Windows reserved device names, trailing space/dot, and DB/JWT/.npmrc secret checks work with 0 false positives")
+
+
 def main() -> int:
     test_vendored_linux_inner_harness_identical()
     test_demo_package_catches_expected_bugs()
@@ -175,6 +224,7 @@ def main() -> int:
     test_dev_paths_windows_macos_linux()
     test_pyinstaller6_bare_onedir_and_installers()
     test_macos_clt_shim_detection()
+    test_windows_reserved_names_trailing_and_extended_secrets()
     print("\nALL SMOKE TESTS PASSED!")
     return 0
 
